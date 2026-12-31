@@ -441,6 +441,13 @@ def convert_weight_keys(state_dict: dict[str, torch.Tensor], model: PreTrainedMo
 
 # --- Utility Functions (largely unchanged) ---
 
+# Dtype used for everything that leaves the trainer: weight sync and checkpoints.
+SYNC_DTYPE = torch.bfloat16
+
+def to_sync_dtype(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Cast floating-point tensors to SYNC_DTYPE; leave other tensors unchanged."""
+    return {k: v.to(SYNC_DTYPE) if v.is_floating_point() else v for k, v in state_dict.items()}
+
 def get_device_name():
     return "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -712,7 +719,12 @@ class BaseFSDPWorker(BaseWorker):
             self.actor_module.to(get_torch_device())
             self.actor_module_fsdp = self.actor_module
 
-        
+        # Keep the trainer's weights in FP32. They were loaded in BF16, and
+        # MixedPrecisionPolicy(param_dtype=bf16) only sets the compute dtype, not the stored one.
+        # BF16 spacing near 0.02 is ~1.2e-4, so an AdamW step at lr ~1e-6 rounds back to the same
+        # value and the update is lost. Must run before the optimizer is created.
+        if for_computation:
+            self.actor_module_fsdp.to(torch.float32)
 
         # 4. Create Optimizer/Scheduler if needed
         if for_computation:
@@ -789,14 +801,14 @@ class BaseFSDPWorker(BaseWorker):
 
             if cpu_state_dict:  # This will be true only on the rank that gets the state_dict
                 # logger.info(f"[{self.rank}] LEAVING: get_cpu_state_dict (with data)")
-                return pickle.dumps(cpu_state_dict)
+                return pickle.dumps(to_sync_dtype(cpu_state_dict))
 
             # logger.info(f"[{self.rank}] LEAVING: get_cpu_state_dict (without data)")
             return None
         else:
             cpu_state_dict = {k: v.cpu() for k, v in self.actor_module_fsdp.state_dict().items()}
             # logger.info(f"[{self.rank}] LEAVING: get_cpu_state_dict (with data, non-fsdp)")
-            return pickle.dumps(cpu_state_dict)
+            return pickle.dumps(to_sync_dtype(cpu_state_dict))
 
 @ray.remote(num_gpus=1)
 class TrainerGPUWorker(BaseFSDPWorker):
@@ -1097,6 +1109,7 @@ class TrainerGPUWorker(BaseFSDPWorker):
 
         if dist.get_rank(self.fsdp_group) == 0:
             os.makedirs(save_directory, exist_ok=True)
+            cpu_state_dict = to_sync_dtype(cpu_state_dict)
             
             # self.actor_module is on the meta device. save_pretrained can be used with it.
             self.actor_module.save_pretrained(save_directory, state_dict=cpu_state_dict)
@@ -1595,7 +1608,9 @@ class TrainerGPUWorker(BaseFSDPWorker):
         params = self._get_actor_params()
         ret = []
         for key, tensor in params.items():
-            ret.append((key, tensor.size(), tensor.dtype))
+            # Send BF16 even though the trainer stores FP32; sync_weights() casts while copying.
+            dtype = SYNC_DTYPE if tensor.is_floating_point() else tensor.dtype
+            ret.append((key, tensor.size(), dtype))
         
         self.weights_info = ret
         # logger.info(f"[{self.rank}] LEAVING: get_trainer_weights_info, created info for {len(self.weights_info)} tensors.")
